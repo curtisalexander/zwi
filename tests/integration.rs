@@ -671,7 +671,14 @@ fn test_archive_extracts_with_powershell_expand_archive() {
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(
-            "Expand-Archive -LiteralPath $env:ZWI_TEST_ARCHIVE -DestinationPath $env:ZWI_TEST_DESTINATION",
+            r#"
+            $ErrorActionPreference = 'Stop'
+            Expand-Archive -LiteralPath $env:ZWI_TEST_ARCHIVE -DestinationPath $env:ZWI_TEST_DESTINATION -Verbose
+            if (!(Test-Path -LiteralPath (Join-Path $env:ZWI_TEST_DESTINATION 'nested/file.txt'))) {
+                Get-ChildItem -Force -Recurse -LiteralPath $env:ZWI_TEST_DESTINATION
+                throw 'Missing nested file'
+            }
+            "#,
         )
         .env("ZWI_TEST_ARCHIVE", &output_zip)
         .env("ZWI_TEST_DESTINATION", &extracted)

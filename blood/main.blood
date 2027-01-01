@@ -59,11 +59,15 @@ priv struct Writer {
     count: u64,
 }
 
+// ZIP creator OS 3 (Unix), version 2.0. Store Unix modes in the high word.
+priv const UNIX_ZIP: u16 = 0x0314
+
 priv fn flush(mut writer: Writer, level: u8) needs { std.tasks.Tasks } fails { zip.Error } {
     if writer.batch.is_empty() { return }
     let entries = std.tasks.par_map(writer.batch) { file =>
         zip.Entry {
             path: file.name.clone(), method: .Deflated,
+            version_made_by: UNIX_ZIP, external_attrs: 0x81a40000,
             crc32: std.hash.crc32(file.data), uncompressed_size: file.data.len(),
             raw_compressed: std.compress.deflate.deflate_level(file.data, level),
         }
@@ -101,7 +105,10 @@ priv fn visit(dir: str, base: str, output: str, args: Args, mut rules: walk.Igno
         for c in item.name.chars() { std.text.push_char(mut key, std.text.upper_char(c)) }
         if !names.insert(move key) { fail Problem { message: "Multiple names including $rel resolve to the same path on Windows" } }
         if folder {
-            writer.archive.put("$rel/", [], .Stored)?
+            writer.archive.put_entry(zip.Entry {
+                path: "$rel/", method: .Stored, crc32: 0, uncompressed_size: 0,
+                raw_compressed: [], version_made_by: UNIX_ZIP, external_attrs: 0x41ed0010,
+            })?
             visit(path, rel, output, args, mut rules, mut writer)?
         } else {
             if !(item.kind is .File) { fail Problem { message: "Unsupported file: $path" } }
