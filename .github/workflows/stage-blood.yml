@@ -1,0 +1,20 @@
+name: Stage verified Blood wheels
+on:
+  push:
+    branches: [experiment/blood]
+    paths: [.github/workflows/stage-blood.yml]
+jobs:
+  stage:
+    if: github.event.before == '14341c9adbb02b0a713ae6d32eed11d64bce48cc'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          gh api repos/$GH_REPO/releases/506733731 | jq -e '.draft and .prerelease and .tag_name == "blood-0.3.0.dev1" and .target_commitish == "14341c9adbb02b0a713ae6d32eed11d64bce48cc"'
+          gh run download 53174575452 --pattern 'blood-wheel-*' --dir dist
+          gh release upload blood-0.3.0.dev1 dist/*/*.whl
