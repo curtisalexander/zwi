@@ -2,6 +2,40 @@
 
 Zip with ignore — a cross-platform CLI tool that creates zip archives from a directory while respecting `.gitignore` rules. The `.git` directory is always excluded.
 
+## Blood experiment
+
+The [Blood port](blood/main.blood) lives alongside the Rust implementation described below.
+The [experimental workflow](https://github.com/curtisalexander/zwi/actions/workflows/blood.yml?query=branch%3Aexperiment%2Fblood)
+builds wheels for Linux x86-64 and ARM64, macOS 15+ ARM64 and Windows x86-64.
+Download the matching `blood-wheel-*` artifact from a successful job and unzip it.
+From the extracted directory, try it without replacing an installed Rust `zwi`:
+
+```sh
+uvx --no-index --find-links . --from zwi==0.3.0.dev1 zwi --help
+```
+
+To install instead, run `uv tool install --no-index --find-links . zwi==0.3.0.dev1`.
+The wheel bundles the native executable. Python only launches it. These are CI artifacts,
+not release assets. Linux builds target the Ubuntu 24.04 runner's glibc environment.
+
+The port walks directories serially, skips symlinks and compresses batches in parallel.
+`--threads` limits files per batch, and `--memory-limit` controls the input batch size.
+An oversized file gets a batch to itself. Blood's ZIP writer keeps compressed entries and
+the final archive in memory, so use Rust for large inputs or live progress reporting.
+
+To build locally on Linux or macOS with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and uv:
+
+```sh
+cd blood
+blood check && blood lint && blood test
+BLOOD_CPU=generic blood build -o zwi
+ZWI_BLOOD_BINARY="$PWD/zwi" uv build --wheel --out-dir dist .
+uvx --offline --from "$PWD"/dist/*.whl zwi --version
+ZWI_BIN="$PWD/zwi" cargo test --test integration
+```
+
+Only the last command needs Rust. It runs the same integration suite used for the Rust binary.
+
 ## Features
 
 - Respects `.gitignore` rules automatically

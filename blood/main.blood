@@ -1,0 +1,175 @@
+namespace zwi
+
+@derive(cli.Command)
+@cli.Command(name: "zwi", about: "zip with ignore (Blood experiment)")
+priv struct Args {
+    @cli.Command(positional: true)
+    directory: str,
+    @cli.Command(short: "o", help: "Output ZIP path")
+    output: Option<str>,
+    @cli.Command(short: "i", help: "Replace .gitignore rules with this file")
+    ignore_file: Option<str>,
+    @cli.Command(short: "j", default: "8", help: "Maximum files compressed together")
+    threads: u64,
+    @cli.Command(default: "6", help: "Deflate level (1-9)")
+    compression_level: u64,
+    @cli.Command(default: "256", help: "Parallel input batch size in MiB (not a process memory cap)")
+    memory_limit: u64,
+    @cli.Command(short: "q", help: "Suppress summary")
+    quiet: bool,
+}
+
+priv fn portable(name: str) -> bool {
+    if name.ends_with(" ") || name.ends_with(".") { return false }
+    let units: u64 = 0
+    for c in name.chars() {
+        let n: u32 = c
+        if n < 32 { return false }
+        match c {
+            '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|' => return false,
+            _ => (),
+        }
+        units += if n > 65535 { 2 } else { 1 }
+    }
+    if units > 255 { return false }
+    let stem = std.text.ascii_upper_str(name.split(".")[0])
+    match stem {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => false,
+        _ => {
+            if stem.starts_with("COM") || stem.starts_with("LPT") {
+                match stem[3..stem.len()] {
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => return false,
+                    _ => (),
+                }
+            }
+            true
+        },
+    }
+}
+
+priv struct Input {
+    name: str,
+    data: Vec<u8>,
+}
+
+priv struct Writer {
+    archive: zip.Archive,
+    batch: Vec<Input>,
+    bytes: u64,
+    count: u64,
+}
+
+priv fn flush(mut writer: Writer, level: u8) needs { std.tasks.Tasks } fails { zip.Error } {
+    if writer.batch.is_empty() { return }
+    let entries = std.tasks.par_map(writer.batch) { file =>
+        zip.Entry {
+            path: file.name.clone(), method: .Deflated,
+            crc32: std.hash.crc32(file.data), uncompressed_size: file.data.len(),
+            raw_compressed: std.compress.deflate.deflate_level(file.data, level),
+        }
+    }
+    writer.batch.clear()
+    writer.bytes = 0
+    while (try entries.pop()) is .Ok(entry) {
+        writer.archive.put_entry(move entry)?
+    }
+}
+
+priv struct Problem { message: str }
+
+priv fn visit(dir: str, base: str, output: str, args: Args, mut rules: walk.Ignore, mut writer: Writer)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, zip.Error, Problem } {
+    let mark = rules.mark()
+    let ignore = std.path.join(dir, ".gitignore")
+    if args.ignore_file.is_none() && std.sys.Fs.exists(ignore)? {
+        rules.add(base, std.sys.Fs.read_text(ignore)?)
+    }
+    let dot = std.path.join(dir, ".ignore")
+    if std.sys.Fs.exists(dot)? {
+        rules.add_tiered(base, .UnderRoot, std.sys.Fs.read_text(dot)?, .Ignore)
+    }
+    let names: Set<str> = Set.new()
+    for item in std.sys.Fs.list(dir)? {
+        if item.name == ".git" || item.kind is .Symlink { continue }
+        let path = std.path.join(dir, item.name)
+        if path == output { continue }
+        let rel = if base.is_empty() { item.name.clone() } else { "$base/${item.name}" }
+        let folder = item.kind is .Dir
+        if rules.ignored(rel, if folder { .Dir } else { .File }) { continue }
+        if !portable(item.name) { fail Problem { message: "$rel cannot be extracted on Windows" } }
+        let key = ""
+        for c in item.name.chars() { std.text.push_char(mut key, std.text.upper_char(c)) }
+        if !names.insert(move key) { fail Problem { message: "Multiple names including $rel resolve to the same path on Windows" } }
+        if folder {
+            writer.archive.put("$rel/", [], .Stored)?
+            visit(path, rel, output, args, mut rules, mut writer)?
+        } else {
+            if !(item.kind is .File) { fail Problem { message: "Unsupported file: $path" } }
+            let size = std.sys.Fs.stat(path)?.len
+            let limit = args.memory_limit * 1048576
+            if writer.batch.len() >= args.threads || writer.bytes >= limit || size > limit - writer.bytes {
+                flush(mut writer, args.compression_level.to_u8())?
+            }
+            let data = std.sys.Fs.read(path)?
+            writer.bytes += data.len()
+            writer.count += 1
+            writer.batch.push(Input { name: rel, data })
+        }
+    }
+    rules.rewind(mark)
+}
+
+priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, zip.Error, Problem } {
+    if args.threads == 0 || args.memory_limit == 0 || args.memory_limit > std.u64.MAX / 1048576 || args.compression_level < 1 || args.compression_level > 9 {
+        fail Problem { message: "Expected positive threads and memory limit, and compression level 1-9" }
+    }
+    let dir = std.sys.Fs.resolve(args.directory)?
+    if !std.sys.Fs.exists(dir)? || !(std.sys.Fs.stat(dir)?.kind is .Dir) {
+        fail Problem { message: "$dir is not a directory" }
+    }
+    let rules = walk.Ignore.empty()
+    if args.ignore_file is .Some(custom) {
+        if !std.sys.Fs.exists(custom)? { fail Problem { message: "Ignore file $custom does not exist" } }
+        rules.add("", std.sys.Fs.read_text(custom)?)
+    } else if !std.sys.Fs.exists(std.path.join(dir, ".gitignore"))? {
+        fail Problem { message: "No .gitignore file found in $dir. Use --ignore-file to specify one." }
+    }
+    let name = std.path.file_name(dir) ?? "archive"
+    let output = args.output ?? "$name.zip"
+    let writer = Writer { archive: zip.Archive.new(), batch: [], bytes: 0, count: 0 }
+    visit(dir, "", std.sys.Fs.resolve(output)?, args, mut rules, mut writer)?
+    flush(mut writer, args.compression_level.to_u8())?
+    let bytes = writer.archive.to_bytes()
+    std.sys.Fs.write_atomic(output, bytes)?
+    if !args.quiet { std.sys.Stdio.eprintln("Created $output (${writer.count} files, ${bytes.len()} bytes)") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = cli.parse_versioned<Args>("zwi", "zwi 0.3.0.dev1", std.os.args()) catch {
+            u => return match u.kind {
+                .Error { .. } => { std.sys.Stdio.eprintln(cli.show(move u)); 2 },
+                _ => {
+                    std.sys.Stdio.write_out(u.message) catch {
+                        std.sys.IoError { .. } => return 1,
+                    }
+                    0
+                },
+            },
+        }
+        try { run(args)? } catch {
+            Problem { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in ignore file"); return 1 },
+            _ => { std.sys.Stdio.eprintln("Invalid ZIP entry"); return 1 },
+        }
+        0
+    }
+}
+
+test "Windows device names and punctuation" {
+    assert !portable("cOm1.txt")
+    assert !portable("bad:name")
+    assert portable("COM10.txt")
+}

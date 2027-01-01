@@ -1,0 +1,145 @@
+name: Experimental Blood wheels
+
+on:
+  push:
+    branches: [experiment/blood]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Blood - ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            archive: blood-0.0.30-linux-x86_64.tar.gz
+            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            archive: blood-0.0.30-linux-arm64.tar.gz
+            sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+          - os: macos-15
+            platform: macos-arm64
+            archive: blood-0.0.30-macos-arm64.tar.gz
+            sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
+          - os: windows-2025
+            platform: windows-x86_64
+            archive: blood-0.0.30-windows-x86_64.zip
+            sha256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
+    env:
+      BLOOD_CPU: generic
+      BLOOD_TOOLCHAIN: local
+      UV_NO_CONFIG: "1"
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux linker and compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-18 lld-18
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Enable Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH'
+      - name: Download and verify Blood 0.0.30
+        shell: python
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.archive }}
+          BLOOD_SHA256: ${{ matrix.sha256 }}
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import tarfile
+          import urllib.request
+          import zipfile
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          archive = root / os.environ["BLOOD_ARCHIVE"]
+          url = "https://github.com/anomalyco/blood/releases/download/v0.0.30/" + archive.name
+          urllib.request.urlretrieve(url, archive)
+          assert hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() == os.environ["BLOOD_SHA256"], "Blood checksum mismatch"
+          install = root / "blood-toolchain"
+          install.mkdir()
+          if archive.suffix == ".zip":
+              with zipfile.ZipFile(archive) as package:
+                  package.extractall(install)
+          else:
+              with tarfile.open(archive) as package:
+                  package.extractall(install, filter="data")
+          name = "blood.exe" if os.name == "nt" else "blood"
+          binaries = [p for p in install.rglob(name) if p.is_file()]
+          assert len(binaries) == 1, binaries
+          stores = list(install.rglob("std-store"))
+          assert len(stores) == 1, stores
+          with open(os.environ["GITHUB_PATH"], "a") as output:
+              output.write(str(binaries[0].parent) + "\n")
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              output.write(f"BLOOD_STD_STORE={stores[0]}\n")
+      - name: Build native executable and wheel
+        working-directory: blood
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+
+          version = subprocess.check_output(["blood", "--version"], text=True)
+          assert version.split()[1] == "0.0.30", version
+          binary = Path(os.environ["RUNNER_TEMP"]) / ("native-zwi.exe" if os.name == "nt" else "native-zwi")
+          subprocess.run(["blood", "build", "-o", str(binary)], check=True)
+          os.environ["ZWI_BLOOD_BINARY"] = str(binary)
+          subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist", "."], check=True)
+      - name: Install wheel into isolated uv tool environment
+        shell: python
+        run: |
+          from email.parser import BytesParser
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import zipfile
+
+          wheels = list(Path("blood/dist").resolve().glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              metadata = BytesParser().parsebytes(wheel.read("zwi-0.3.0.dev1.dist-info/METADATA"))
+              assert metadata["Name"] == "zwi" and metadata["Version"] == "0.3.0.dev1"
+              assert not metadata.get_all("Requires-Dist"), metadata.get_all("Requires-Dist")
+              assert "Tag: py3-none-" in wheel.read("zwi-0.3.0.dev1.dist-info/WHEEL").decode()
+          tools = Path(os.environ["RUNNER_TEMP"]) / "isolated-tools"
+          bins = Path(os.environ["RUNNER_TEMP"]) / "isolated-bin"
+          os.environ.update(UV_TOOL_DIR=str(tools), UV_TOOL_BIN_DIR=str(bins))
+          subprocess.run(["uv", "tool", "install", "--offline", "--python", sys.executable, str(wheels[0])], check=True)
+          executable = bins / ("zwi.exe" if os.name == "nt" else "zwi")
+          python = tools / "zwi" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+          # Neither entry point may depend on the source checkout or a PATH zwi.
+          subprocess.run([str(executable), "--help"], cwd=tools, check=True)
+          subprocess.run([str(python), "-I", "-m", "zwi", "--help"], cwd=tools, check=True)
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              output.write(f"ZWI_BIN={executable.resolve()}\n")
+      - name: Run existing integration suite against installed wheel
+        run: cargo test --test integration
+      - name: Upload experimental wheel only
+        uses: actions/upload-artifact@v7
+        with:
+          name: blood-wheel-${{ matrix.platform }}
+          path: blood/dist/*.whl
+          if-no-files-found: error

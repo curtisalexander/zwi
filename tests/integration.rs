@@ -51,6 +51,9 @@ fn validate_all_zip_entries(zip_path: &Path) {
 
 /// Helper: create a Command for the zwi binary.
 fn zwi_cmd() -> Command {
+    if let Some(binary) = std::env::var_os("ZWI_BIN") {
+        return Command::new(binary);
+    }
     cargo_bin_cmd!("zwi")
 }
 

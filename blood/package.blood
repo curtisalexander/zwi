@@ -1,0 +1,6 @@
+Package {
+    name: "zwi"
+    version: "0.3.0"
+    entry: "zwi.main"
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+}
