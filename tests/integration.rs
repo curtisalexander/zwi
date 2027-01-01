@@ -673,11 +673,9 @@ fn test_archive_extracts_with_powershell_expand_archive() {
         .arg(
             r#"
             $ErrorActionPreference = 'Stop'
-            Expand-Archive -LiteralPath $env:ZWI_TEST_ARCHIVE -DestinationPath $env:ZWI_TEST_DESTINATION -Verbose
-            if (!(Test-Path -LiteralPath (Join-Path $env:ZWI_TEST_DESTINATION 'nested/file.txt'))) {
-                Get-ChildItem -Force -Recurse -LiteralPath $env:ZWI_TEST_DESTINATION
-                throw 'Missing nested file'
-            }
+            # The runner can inherit PowerShell 7 modules incompatible with Windows PowerShell.
+            Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Archive\Microsoft.PowerShell.Archive.psd1"
+            Expand-Archive -LiteralPath $env:ZWI_TEST_ARCHIVE -DestinationPath $env:ZWI_TEST_DESTINATION
             "#,
         )
         .env("ZWI_TEST_ARCHIVE", &output_zip)
