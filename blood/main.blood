@@ -58,6 +58,8 @@ priv struct Writer {
     entries: u64 = 0,
     temporary: str,
     output: str,
+    temporary_id: Option<std.sys.FileId>,
+    output_id: Option<std.sys.FileId>,
     batch: Vec<Input>,
     bytes: u64 = 0,
     count: u64 = 0,
@@ -96,7 +98,7 @@ priv fn visit(dir: str, base: str, dest: std.sys.AtomicFile, args: Args, mut rul
     let names: Set<str> = Set.new()
     for item in std.sys.Fs.list(dir)? {
         if item.name == ".git" || item.kind is .Symlink { continue }
-        let path = std.path.join(dir, item.name)
+        let path = std.path.join_in(std.path.host_flavor(), dir, item.name)
         if path == writer.output || path == writer.temporary { continue }
         let rel = if base.is_empty() { item.name.clone() } else { "$base/${item.name}" }
         let folder = item.kind is .Dir
@@ -111,7 +113,11 @@ priv fn visit(dir: str, base: str, dest: std.sys.AtomicFile, args: Args, mut rul
             visit(path, rel, dest, args, mut rules, mut writer)?
         } else {
             if !(item.kind is .File) { fail Problem { message: "Unsupported file: $path" } }
-            let size = std.sys.Fs.stat(path)?.len
+            let stat = std.sys.Fs.stat(path)?
+            // Windows may enumerate a different spelling of the output path.
+            let id = stat.file_id()
+            if id.is_some() && (id == writer.temporary_id || id == writer.output_id) { continue }
+            let size = stat.len
             let limit = args.memory_limit * 1048576
             let large = size > 1048576 || size > limit / 2
             if large || writer.batch.len() >= args.threads || size > limit / 2 - writer.bytes {
@@ -146,13 +152,16 @@ priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib
     } else if !std.sys.Fs.exists(std.path.join(dir, ".gitignore"))? {
         fail Problem { message: "No .gitignore file found in $dir. Use --ignore-file to specify one." }
     }
-    let name = std.path.file_name(dir) ?? "archive"
+    let name = std.path.file_name_in(std.path.host_flavor(), dir) ?? "archive"
     let output = args.output ?? "$name.zip"
     let dest = std.sys.AtomicFile.create(output, 420)?
     let (count, size) = {
         errdefer std.sys.AtomicFile.abort(move dest)
+        let temporary = std.sys.Fs.resolve(dest.temp_path().to_str()?)?
         let writer = Writer { directory: std.bytes.Bytes.new(), batch: [],
-            output: std.sys.Fs.resolve(output)?, temporary: std.sys.Fs.resolve(dest.temp_path().to_str()?)? }
+            temporary_id: std.sys.Fs.stat(temporary)?.file_id(), temporary,
+            output_id: if std.sys.Fs.exists(output)? { std.sys.Fs.stat(output)?.file_id() } else { .None },
+            output: std.sys.Fs.resolve(output)? }
         visit(dir, "", dest, args, mut rules, mut writer)?
         flush(mut writer, dest, args.compression_level.to_u8())?
         finish(mut writer.directory, writer.entries, writer.offset)

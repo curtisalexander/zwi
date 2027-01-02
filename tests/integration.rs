@@ -426,6 +426,7 @@ fn test_output_inside_source_is_not_archived() {
     create_file(&dir, ".gitignore", "");
     create_file(&dir, "file.txt", "content");
     let output_zip = dir.join("output.zip");
+    fs::write(&output_zip, "previous archive").unwrap();
 
     zwi_cmd()
         .arg(&dir)
