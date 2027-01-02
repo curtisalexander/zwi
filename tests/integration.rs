@@ -462,10 +462,16 @@ fn test_small_memory_limit_falls_back_to_streaming() {
     let dir = tmp.path().join("project");
     fs::create_dir_all(&dir).unwrap();
     create_file(&dir, ".gitignore", "");
-    // Distinct chunks and a short final read catch dropped or repeated blocks.
-    let contents = (0..9)
-        .flat_map(|i| std::iter::repeat_n(b'a' + i, 256 * 1024 + 1))
-        .collect::<Vec<_>>();
+    // Switch from incompressible data to repeated bytes, ending mid-block.
+    let mut state = 42u32;
+    let mut contents = Vec::new();
+    for _ in 0..(256 * 1024) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        contents.extend_from_slice(&state.to_le_bytes());
+    }
+    contents.resize(2 * 1024 * 1024 + 7, b'x');
     fs::write(dir.join("large.bin"), &contents).unwrap();
     let output_zip = tmp.path().join("output.zip");
 
@@ -478,7 +484,12 @@ fn test_small_memory_limit_falls_back_to_streaming() {
         .assert()
         .success();
 
-    assert!(zip_file_content(&output_zip, "large.bin").as_bytes() == contents);
+    let mut archive = ZipArchive::new(fs::File::open(output_zip).unwrap()).unwrap();
+    let mut entry = archive.by_name("large.bin").unwrap();
+    assert!(entry.compressed_size() < 1500 * 1024);
+    let mut extracted = Vec::new();
+    entry.read_to_end(&mut extracted).unwrap();
+    assert!(extracted == contents);
 }
 
 #[test]

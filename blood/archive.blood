@@ -6,6 +6,7 @@ priv extern service Zlib {
 
 priv const CHUNK: u64 = 262144
 priv const MAX32: u64 = 0xffffffff
+priv const ZIP64_THRESHOLD: u64 = 0xff000000
 
 priv struct Entry {
     name: str,
@@ -21,7 +22,7 @@ priv fn header(mut out: std.bytes.Bytes, e: Entry, offset: u64, central: bool) {
     let folder = e.name.ends_with("/")
     let pending = e.streamed && !central
     // Reserve room for deflate expansion before the compressed size is known.
-    let wide = e.plain >= 0xff000000
+    let wide = e.plain >= ZIP64_THRESHOLD
     let far = central && offset >= MAX32
     let extra: u16 = if wide && far { 28 } else if wide { 20 } else if far { 12 } else { 0 }
     if central {
@@ -105,6 +106,7 @@ priv fn stream(mut w: Writer, dest: std.sys.AtomicFile, path: str, move e: Entry
     let input = std.bytes.Bytes.with_capacity(CHUNK)
     let output = std.bytes.Bytes.zeroed(CHUNK + 4096)
     let remaining = e.plain
+    let expanded = false
     while remaining > 0 {
         input.clear()
         let want = std.num.min(remaining, CHUNK)
@@ -116,8 +118,12 @@ priv fn stream(mut w: Writer, dest: std.sys.AtomicFile, path: str, move e: Entry
         }
         remaining -= want
         e.crc = std.hash.crc32_from(e.crc, input)
-        let n = Zlib.block(input, mut output.slice_mut(0, CHUNK + 4096), level, remaining == 0)
+        // After an expanding block, try Blood's fast encoder first. Use stored
+        // DEFLATE blocks only when the entire next chunk also fails to shrink.
+        let store = expanded && std.compress.deflate.deflate_level(input, 1).len() >= want
+        let n = Zlib.block(input, mut output.slice_mut(0, CHUNK + 4096), if store { 0 } else { level }, remaining == 0)
         if n == 0 { fail Problem { message: "Compression failed: $path" } }
+        expanded = n >= want
         dest.write_all(output.view_of()[0..n])?
         e.packed += n
     }
@@ -125,7 +131,7 @@ priv fn stream(mut w: Writer, dest: std.sys.AtomicFile, path: str, move e: Entry
     let descriptor = std.bytes.Bytes.new()
     descriptor.push_u32_le(0x08074b50)
     descriptor.push_u32_le(e.crc)
-    if e.plain >= 0xff000000 {
+    if e.plain >= ZIP64_THRESHOLD {
         descriptor.push_u64_le(e.packed)
         descriptor.push_u64_le(e.plain)
     } else {

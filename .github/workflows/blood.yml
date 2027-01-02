@@ -67,7 +67,9 @@ jobs:
           $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
           New-Item -ItemType Directory -Force blood/vendor/include, blood/vendor/lib | Out-Null
           Copy-Item "$zlib/include/zlib.h", "$zlib/include/zconf.h" blood/vendor/include/
-          Copy-Item "$zlib/lib/zlib.lib" blood/vendor/lib/
+          $library = @(Get-ChildItem "$zlib/lib/*.lib")
+          if ($library.Count -ne 1) { throw "Expected one static zlib library: $library" }
+          Copy-Item $library[0].FullName blood/vendor/lib/zlib.lib
       - name: Download and verify Blood 0.0.30
         shell: python
         env:
