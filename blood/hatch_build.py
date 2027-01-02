@@ -31,4 +31,4 @@ class CustomBuildHook(BuildHookInterface):
         name = "zwi.exe" if os.name == "nt" else "zwi"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{platform}"
-        build_data["force_include"][str(binary)] = f"zwi/_native/{name}"
+        build_data["shared_scripts"][str(binary)] = name

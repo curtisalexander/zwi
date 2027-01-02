@@ -4,14 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zwi"
-version = "0.3.0.dev1"
+version = "0.3.0.dev2"
 description = "Zip with ignore — experimental native Blood implementation"
 license = "MIT"
 requires-python = ">=3.9"
 dependencies = []
-
-[project.scripts]
-zwi = "zwi:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["python/zwi"]

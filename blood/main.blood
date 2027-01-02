@@ -53,36 +53,37 @@ priv struct Input {
 }
 
 priv struct Writer {
-    archive: zip.Archive,
+    directory: std.bytes.Bytes,
+    offset: u64 = 0,
+    entries: u64 = 0,
+    temporary: str,
+    output: str,
     batch: Vec<Input>,
-    bytes: u64,
-    count: u64,
+    bytes: u64 = 0,
+    count: u64 = 0,
 }
 
-// ZIP creator OS 3 (Unix), version 2.0. Store Unix modes in the high word.
-priv const UNIX_ZIP: u16 = 0x0314
-
-priv fn flush(mut writer: Writer, level: u8) needs { std.tasks.Tasks } fails { zip.Error } {
+priv fn flush(mut writer: Writer, dest: std.sys.AtomicFile, level: u8)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
     if writer.batch.is_empty() { return }
     let entries = std.tasks.par_map(writer.batch) { file =>
-        zip.Entry {
-            path: file.name.clone(), method: .Deflated,
-            version_made_by: UNIX_ZIP, external_attrs: 0x81a40000,
-            crc32: std.hash.crc32(file.data), uncompressed_size: file.data.len(),
-            raw_compressed: std.compress.deflate.deflate_level(file.data, level),
-        }
+        let data = std.compress.deflate.deflate_level(file.data, level)
+        let entry = Entry { name: file.name.clone(), crc: std.hash.crc32(file.data),
+            plain: file.data.len(), packed: data.len() }
+        (entry, data)
     }
     writer.batch.clear()
     writer.bytes = 0
-    while (try entries.pop()) is .Ok(entry) {
-        writer.archive.put_entry(move entry)?
+    while (try entries.pop()) is .Ok(pair) {
+        let (entry, data) = pair
+        append(mut writer, dest, entry, data)?
     }
 }
 
 priv struct Problem { message: str }
 
-priv fn visit(dir: str, base: str, output: str, args: Args, mut rules: walk.Ignore, mut writer: Writer)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, zip.Error, Problem } {
+priv fn visit(dir: str, base: str, dest: std.sys.AtomicFile, args: Args, mut rules: walk.Ignore, mut writer: Writer)
+    needs { std.sys.Fs, std.tasks.Tasks, Zlib } fails { std.sys.IoError, std.Malformed, Problem } {
     let mark = rules.mark()
     let ignore = std.path.join(dir, ".gitignore")
     if args.ignore_file.is_none() && std.sys.Fs.exists(ignore)? {
@@ -96,38 +97,41 @@ priv fn visit(dir: str, base: str, output: str, args: Args, mut rules: walk.Igno
     for item in std.sys.Fs.list(dir)? {
         if item.name == ".git" || item.kind is .Symlink { continue }
         let path = std.path.join(dir, item.name)
-        if path == output { continue }
+        if path == writer.output || path == writer.temporary { continue }
         let rel = if base.is_empty() { item.name.clone() } else { "$base/${item.name}" }
         let folder = item.kind is .Dir
         if rules.ignored(rel, if folder { .Dir } else { .File }) { continue }
+        if rel.len() + 1 > 65535 { fail Problem { message: "ZIP path too long: $rel" } }
         if !portable(item.name) { fail Problem { message: "$rel cannot be extracted on Windows" } }
         let key = ""
         for c in item.name.chars() { std.text.push_char(mut key, std.text.upper_char(c)) }
         if !names.insert(move key) { fail Problem { message: "Multiple names including $rel resolve to the same path on Windows" } }
         if folder {
-            writer.archive.put_entry(zip.Entry {
-                path: "$rel/", method: .Stored, crc32: 0, uncompressed_size: 0,
-                raw_compressed: [], version_made_by: UNIX_ZIP, external_attrs: 0x41ed0010,
-            })?
-            visit(path, rel, output, args, mut rules, mut writer)?
+            append(mut writer, dest, Entry { name: "$rel/" }, [])?
+            visit(path, rel, dest, args, mut rules, mut writer)?
         } else {
             if !(item.kind is .File) { fail Problem { message: "Unsupported file: $path" } }
             let size = std.sys.Fs.stat(path)?.len
             let limit = args.memory_limit * 1048576
-            if writer.batch.len() >= args.threads || writer.bytes >= limit || size > limit - writer.bytes {
-                flush(mut writer, args.compression_level.to_u8())?
+            let large = size > 1048576 || size > limit / 2
+            if large || writer.batch.len() >= args.threads || size > limit / 2 - writer.bytes {
+                flush(mut writer, dest, args.compression_level.to_u8())?
             }
-            let data = std.sys.Fs.read(path)?
-            writer.bytes += data.len()
             writer.count += 1
-            writer.batch.push(Input { name: rel, data })
+            if large {
+                stream(mut writer, dest, path, Entry { name: rel, plain: size, streamed: true }, args.compression_level.to_u8())?
+            } else {
+                let data = std.sys.Fs.read_regular_bounded_nofollow(path, size)?
+                writer.bytes += data.len()
+                writer.batch.push(Input { name: rel, data: std.bytes.Bytes.into_vec(move data) })
+            }
         }
     }
     rules.rewind(mark)
 }
 
-priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.Malformed, zip.Error, Problem } {
+priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib }
+    fails { std.sys.IoError, std.Malformed, Problem } {
     if args.threads == 0 || args.memory_limit == 0 || args.memory_limit > std.u64.MAX / 1048576 || args.compression_level < 1 || args.compression_level > 9 {
         fail Problem { message: "Expected positive threads and memory limit, and compression level 1-9" }
     }
@@ -144,17 +148,24 @@ priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     }
     let name = std.path.file_name(dir) ?? "archive"
     let output = args.output ?? "$name.zip"
-    let writer = Writer { archive: zip.Archive.new(), batch: [], bytes: 0, count: 0 }
-    visit(dir, "", std.sys.Fs.resolve(output)?, args, mut rules, mut writer)?
-    flush(mut writer, args.compression_level.to_u8())?
-    let bytes = writer.archive.to_bytes()
-    std.sys.Fs.write_atomic(output, bytes)?
-    if !args.quiet { std.sys.Stdio.eprintln("Created $output (${writer.count} files, ${bytes.len()} bytes)") }
+    let dest = std.sys.AtomicFile.create(output, 420)?
+    let (count, size) = {
+        errdefer std.sys.AtomicFile.abort(move dest)
+        let writer = Writer { directory: std.bytes.Bytes.new(), batch: [],
+            output: std.sys.Fs.resolve(output)?, temporary: std.sys.Fs.resolve(dest.temp_path().to_str()?)? }
+        visit(dir, "", dest, args, mut rules, mut writer)?
+        flush(mut writer, dest, args.compression_level.to_u8())?
+        finish(mut writer.directory, writer.entries, writer.offset)
+        dest.write_all(writer.directory)?
+        (writer.count, writer.offset + writer.directory.len())
+    }
+    std.sys.AtomicFile.commit(move dest)?
+    if !args.quiet { std.sys.Stdio.eprintln("Created $output ($count files, $size bytes)") }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let args = cli.parse_versioned<Args>("zwi", "zwi 0.3.0.dev1", std.os.args()) catch {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Zlib } {
+        let args = cli.parse_versioned<Args>("zwi", "zwi 0.3.0.dev2", std.os.args()) catch {
             u => return match u.kind {
                 .Error { .. } => { std.sys.Stdio.eprintln(cli.show(move u)); 2 },
                 _ => {
@@ -169,7 +180,6 @@ pub fn main() -> u8 {
             Problem { message } => { std.sys.Stdio.eprintln(message); return 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
             std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in ignore file"); return 1 },
-            _ => { std.sys.Stdio.eprintln("Invalid ZIP entry"); return 1 },
         }
         0
     }

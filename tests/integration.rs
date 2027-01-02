@@ -434,7 +434,7 @@ fn test_output_inside_source_is_not_archived() {
         .assert()
         .success();
 
-    assert!(!zip_entries(&output_zip).contains(&"output.zip".to_string()));
+    assert_eq!(zip_entries(&output_zip), [".gitignore", "file.txt"]);
 }
 
 #[test]
@@ -462,7 +462,11 @@ fn test_small_memory_limit_falls_back_to_streaming() {
     let dir = tmp.path().join("project");
     fs::create_dir_all(&dir).unwrap();
     create_file(&dir, ".gitignore", "");
-    fs::write(dir.join("large.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    // Distinct chunks and a short final read catch dropped or repeated blocks.
+    let contents = (0..9)
+        .flat_map(|i| std::iter::repeat_n(b'a' + i, 256 * 1024 + 1))
+        .collect::<Vec<_>>();
+    fs::write(dir.join("large.bin"), &contents).unwrap();
     let output_zip = tmp.path().join("output.zip");
 
     zwi_cmd()
@@ -474,10 +478,7 @@ fn test_small_memory_limit_falls_back_to_streaming() {
         .assert()
         .success();
 
-    assert_eq!(
-        zip_file_content(&output_zip, "large.bin").len(),
-        2 * 1024 * 1024
-    );
+    assert!(zip_file_content(&output_zip, "large.bin").as_bytes() == contents);
 }
 
 #[test]

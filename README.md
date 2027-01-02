@@ -11,26 +11,29 @@ Download the matching `blood-wheel-*` artifact from a successful job and unzip i
 From the extracted directory, try it without replacing an installed Rust `zwi`:
 
 ```sh
-uvx --no-index --find-links . --from zwi==0.3.0.dev1 zwi --help
+uvx --no-index --find-links . --from zwi==0.3.0.dev2 zwi --help
 ```
 
-To install instead, run `uv tool install --no-index --find-links . zwi==0.3.0.dev1`.
-The wheel bundles the native executable. Python only launches it. These are CI artifacts,
-not release assets. Linux builds target the Ubuntu 24.04 runner's glibc environment.
+To install instead, run `uv tool install --no-index --find-links . zwi==0.3.0.dev2`.
+The wheel installs the native `zwi` command directly. Running it does not start Python.
+`python -m zwi` remains available. Linux builds target Ubuntu 24.04's glibc environment.
 
-The port walks directories serially, skips symlinks and compresses batches in parallel.
-`--threads` limits files per batch, and `--memory-limit` controls the input batch size.
-An oversized file gets a batch to itself. Blood's ZIP writer keeps compressed entries and
-the final archive in memory, so use Rust for large inputs or live progress reporting.
+The port walks directories serially, skips symlinks and writes to a temporary file beside
+the destination. It replaces the destination only after the ZIP is complete. Files over
+1 MiB or half the configured memory budget stream in 256 KiB chunks using zlib. Smaller
+files use Blood's parallel DEFLATE encoder. `--threads` limits files per batch, and half
+of `--memory-limit` is reserved for compressed output. The ZIP directory, path names and
+compression scratch space cost additional memory. Use Rust for live progress reporting.
 
-To build locally on Linux or macOS with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and uv:
+To build locally on Linux or macOS, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang, uv and zlib headers (`zlib1g-dev` on Ubuntu, included in the macOS SDK).
+Windows CI statically links vcpkg's `zlib:x64-windows-static-md`.
 
 ```sh
 cd blood
 blood check && blood lint && blood test
 BLOOD_CPU=generic blood build -o zwi
 ZWI_BLOOD_BINARY="$PWD/zwi" uv build --wheel --out-dir dist .
-uvx --offline --from "$PWD"/dist/*.whl zwi --version
+uvx --offline --from "$PWD"/dist/zwi-0.3.0.dev2-*.whl zwi --version
 ZWI_BIN="$PWD/zwi" cargo test --test integration
 ```
 

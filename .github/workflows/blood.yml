@@ -48,7 +48,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang-18 lld-18
+          sudo apt-get install --yes clang-18 lld-18 zlib1g-dev
           echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
@@ -58,6 +58,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH'
+      - name: Install Windows static zlib
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install zlib:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
+          New-Item -ItemType Directory -Force blood/vendor/include, blood/vendor/lib | Out-Null
+          Copy-Item "$zlib/include/zlib.h", "$zlib/include/zconf.h" blood/vendor/include/
+          Copy-Item "$zlib/lib/zlib.lib" blood/vendor/lib/
       - name: Download and verify Blood 0.0.30
         shell: python
         env:
@@ -104,6 +114,7 @@ jobs:
           version = subprocess.check_output(["blood", "--version"], text=True)
           assert version.split()[1] == "0.0.30", version
           binary = Path(os.environ["RUNNER_TEMP"]) / ("native-zwi.exe" if os.name == "nt" else "native-zwi")
+          subprocess.run(["blood", "test"], check=True)
           subprocess.run(["blood", "build", "-o", str(binary)], check=True)
           os.environ["ZWI_BLOOD_BINARY"] = str(binary)
           subprocess.run(["uv", "build", "--wheel", "--out-dir", "dist", "."], check=True)
@@ -119,20 +130,40 @@ jobs:
 
           wheels = list(Path("blood/dist").resolve().glob("*.whl"))
           assert len(wheels) == 1, wheels
+          name = "zwi.exe" if os.name == "nt" else "zwi"
+          native = (Path(os.environ["RUNNER_TEMP"]) / ("native-zwi.exe" if os.name == "nt" else "native-zwi")).read_bytes()
+          assert native.startswith(b"MZ" if os.name == "nt" else b"\xcf\xfa\xed\xfe" if sys.platform == "darwin" else b"\x7fELF")
           with zipfile.ZipFile(wheels[0]) as wheel:
-              metadata = BytesParser().parsebytes(wheel.read("zwi-0.3.0.dev1.dist-info/METADATA"))
-              assert metadata["Name"] == "zwi" and metadata["Version"] == "0.3.0.dev1"
+              metadata = BytesParser().parsebytes(wheel.read("zwi-0.3.0.dev2.dist-info/METADATA"))
+              assert metadata["Name"] == "zwi" and metadata["Version"] == "0.3.0.dev2"
               assert not metadata.get_all("Requires-Dist"), metadata.get_all("Requires-Dist")
-              assert "Tag: py3-none-" in wheel.read("zwi-0.3.0.dev1.dist-info/WHEEL").decode()
+              assert "Tag: py3-none-" in wheel.read("zwi-0.3.0.dev2.dist-info/WHEEL").decode()
+              assert not any(path.endswith("entry_points.txt") or "/_native/" in path for path in wheel.namelist())
+              script = wheel.getinfo(f"zwi-0.3.0.dev2.data/scripts/{name}")
+              assert wheel.read(script) == native, "Wheel script is not the native executable"
+              if os.name != "nt":
+                  assert (script.external_attr >> 16) & 0o111, "Wheel script is not executable"
           tools = Path(os.environ["RUNNER_TEMP"]) / "isolated-tools"
           bins = Path(os.environ["RUNNER_TEMP"]) / "isolated-bin"
           os.environ.update(UV_TOOL_DIR=str(tools), UV_TOOL_BIN_DIR=str(bins))
           subprocess.run(["uv", "tool", "install", "--offline", "--python", sys.executable, str(wheels[0])], check=True)
-          executable = bins / ("zwi.exe" if os.name == "nt" else "zwi")
+          executable = bins / name
           python = tools / "zwi" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+          installed = python.parent / name
+          assert installed.read_bytes() == native, "Installed script is not the native executable"
+          exposed = executable.read_bytes()
+          # uv may expose a native Windows trampoline instead of copying the executable.
+          assert exposed == native or (os.name == "nt" and exposed.startswith(b"MZ")), "Unexpected tool launcher"
           # Neither entry point may depend on the source checkout or a PATH zwi.
-          subprocess.run([str(executable), "--help"], cwd=tools, check=True)
-          subprocess.run([str(python), "-I", "-m", "zwi", "--help"], cwd=tools, check=True)
+          env = {**os.environ, "PATH": ""}
+          # The exposed CLI (including a uv trampoline) must work without its Python.
+          hidden = python.with_name(python.name + ".disabled")
+          python.rename(hidden)
+          try:
+              subprocess.run([str(executable), "--help"], cwd=tools, env=env, check=True)
+          finally:
+              hidden.rename(python)
+          subprocess.run([str(python), "-I", "-m", "zwi", "--help"], cwd=tools, env=env, check=True)
           with open(os.environ["GITHUB_ENV"], "a") as output:
               output.write(f"ZWI_BIN={executable.resolve()}\n")
       - name: Run existing integration suite against installed wheel

@@ -1,0 +1,139 @@
+namespace zwi
+
+priv extern service Zlib {
+    fn block(input: [u8], mut output: [u8], level: u8, last: bool) -> u64 = "zwi_deflate_block"
+}
+
+priv const CHUNK: u64 = 262144
+priv const MAX32: u64 = 0xffffffff
+
+priv struct Entry {
+    name: str,
+    plain: u64 = 0,
+    packed: u64 = 0,
+    crc: u32 = 0,
+    streamed: bool = false,
+}
+
+// ZIP APPNOTE 4.3: the local and central records share the fields from
+// version-needed through extra length. Streamed sizes follow the payload.
+priv fn header(mut out: std.bytes.Bytes, e: Entry, offset: u64, central: bool) {
+    let folder = e.name.ends_with("/")
+    let pending = e.streamed && !central
+    // Reserve room for deflate expansion before the compressed size is known.
+    let wide = e.plain >= 0xff000000
+    let far = central && offset >= MAX32
+    let extra: u16 = if wide && far { 28 } else if wide { 20 } else if far { 12 } else { 0 }
+    if central {
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(if extra > 0 { 0x032d } else { 0x0314 })
+    } else {
+        out.push_u32_le(0x04034b50)
+    }
+    out.push_u16_le(if extra > 0 { 45 } else { 20 })
+    out.push_u16_le(if e.streamed { 0x0808 } else { 0x0800 })
+    out.push_u16_le(if folder { 0 } else { 8 })
+    out.push_u32_le(0x00210000) // 1980-01-01
+    out.push_u32_le(if pending { 0 } else { e.crc })
+    out.push_u32_le(if wide { 0xffffffff } else if pending { 0 } else { e.packed.to_u32() })
+    out.push_u32_le(if wide { 0xffffffff } else if pending { 0 } else { e.plain.to_u32() })
+    out.push_u16_le(e.name.len().to_u16())
+    out.push_u16_le(extra)
+    if central {
+        out.push_u32_le(0) // comment length, disk number
+        out.push_u16_le(0)
+        out.push_u32_le(if folder { 0x41ed0010 } else { 0x81a40000 })
+        out.push_u32_le(std.num.min(offset, MAX32).to_u32())
+    }
+    out.push_str(e.name)
+    if extra > 0 {
+        out.push_u16_le(1) // ZIP64 extended information
+        out.push_u16_le(extra - 4)
+        if wide {
+            out.push_u64_le(if pending { 0 } else { e.plain })
+            out.push_u64_le(if pending { 0 } else { e.packed })
+        }
+        if far { out.push_u64_le(offset) }
+    }
+}
+
+priv fn finish(mut directory: std.bytes.Bytes, count: u64, offset: u64) {
+    let size = directory.len()
+    if count >= 65535 || size >= MAX32 || offset >= MAX32 {
+        directory.push_u32_le(0x06064b50)
+        directory.push_u64_le(44)
+        directory.push_u16_le(0x032d)
+        directory.push_u16_le(45)
+        directory.push_u64_le(0)
+        directory.push_u64_le(count)
+        directory.push_u64_le(count)
+        directory.push_u64_le(size)
+        directory.push_u64_le(offset)
+        directory.push_u32_le(0x07064b50)
+        directory.push_u32_le(0)
+        directory.push_u64_le(offset + size)
+        directory.push_u32_le(1)
+    }
+    directory.push_u32_le(0x06054b50)
+    directory.push_u32_le(0)
+    let n = std.num.min(count, 65535).to_u16()
+    directory.push_u16_le(n)
+    directory.push_u16_le(n)
+    directory.push_u32_le(std.num.min(size, MAX32).to_u32())
+    directory.push_u32_le(std.num.min(offset, MAX32).to_u32())
+    directory.push_u16_le(0)
+}
+
+priv fn append(mut w: Writer, dest: std.sys.AtomicFile, e: Entry, data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let local = std.bytes.Bytes.new()
+    header(mut local, e, w.offset, false)
+    dest.write_all(local)?
+    dest.write_all(data)?
+    header(mut w.directory, e, w.offset, true)
+    w.offset += local.len() + data.len()
+    w.entries += 1
+}
+
+priv fn stream(mut w: Writer, dest: std.sys.AtomicFile, path: str, move e: Entry, level: u8)
+    needs { std.sys.Fs, Zlib } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let local = std.bytes.Bytes.new()
+    header(mut local, e, w.offset, false)
+    dest.write_all(local)?
+    let input = std.bytes.Bytes.with_capacity(CHUNK)
+    let output = std.bytes.Bytes.zeroed(CHUNK + 4096)
+    let remaining = e.plain
+    while remaining > 0 {
+        input.clear()
+        let want = std.num.min(remaining, CHUNK)
+        while input.len() < want {
+            let left = want - input.len()
+            if std.sys.Fs.read_some_max(fd, mut input, left)? == 0 {
+                fail Problem { message: "File shrank while archiving: $path" }
+            }
+        }
+        remaining -= want
+        e.crc = std.hash.crc32_from(e.crc, input)
+        let n = Zlib.block(input, mut output.slice_mut(0, CHUNK + 4096), level, remaining == 0)
+        if n == 0 { fail Problem { message: "Compression failed: $path" } }
+        dest.write_all(output.view_of()[0..n])?
+        e.packed += n
+    }
+    if std.sys.Fs.stat_fd(fd)?.len != e.plain { fail Problem { message: "File changed while archiving: $path" } }
+    let descriptor = std.bytes.Bytes.new()
+    descriptor.push_u32_le(0x08074b50)
+    descriptor.push_u32_le(e.crc)
+    if e.plain >= 0xff000000 {
+        descriptor.push_u64_le(e.packed)
+        descriptor.push_u64_le(e.plain)
+    } else {
+        descriptor.push_u32_le(e.packed.to_u32())
+        descriptor.push_u32_le(e.plain.to_u32())
+    }
+    dest.write_all(descriptor)?
+    header(mut w.directory, e, w.offset, true)
+    w.offset += local.len() + e.packed + descriptor.len()
+    w.entries += 1
+}
